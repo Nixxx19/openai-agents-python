@@ -1,10 +1,18 @@
-"""Count actual generation requests across tool batches and agent transfers."""
+"""Count completed model calls across retries, tool batches and agent transfers."""
 
 import asyncio
 
 import pytest
 
-from openai_agents.codex import Agent, MaxTurnsExceeded, function_tool
+from openai_agents.codex import Agent, MaxTurnsExceeded, RunRetrying, function_tool
+
+RETRYABLE = {
+    "type": "response.failed",
+    "response": {
+        "id": "resp_failed",
+        "error": {"code": "server_error", "message": "Synthetic failure"},
+    },
+}
 
 
 @function_tool
@@ -92,3 +100,34 @@ def test_model_steps_respect_the_cap_before_scheduling_another_request(mock_mode
     with use_model_steps(run_model_step), pytest.raises(MaxTurnsExceeded) as error:
         asyncio.run(agent.run("Question", max_turns=1))
     assert len(mock_model.requests) == len(error.value.usage.responses) == 1
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_retried_request_uses_one_model_call(mock_model, limit):
+    for _ in range(limit - 1):
+        mock_model.call("lookup", {})
+    mock_model.events(RETRYABLE)
+    mock_model.reply("Answer")
+
+    async def run():
+        retries = 0
+        agent = Agent(model="fixture", tools=[lookup])
+        async for event in agent.stream("Question", max_turns=limit):
+            if isinstance(event, RunRetrying):
+                retries += 1
+            else:
+                last = event
+        assert retries == 1
+        return last
+
+    assert asyncio.run(run()).final_output == "Answer"
+    assert len(mock_model.requests) == limit + 1
+
+
+def test_cap_still_stops_after_retried_requests(mock_model):
+    mock_model.events(RETRYABLE)
+    mock_model.call("lookup", {})
+    with pytest.raises(MaxTurnsExceeded) as error:
+        asyncio.run(Agent(model="fixture", tools=[lookup]).run("Question", max_turns=1))
+    assert len(mock_model.requests) == 2
+    assert len(error.value.usage.responses) == 1

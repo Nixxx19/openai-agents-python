@@ -244,12 +244,13 @@ impl ToolContributor for RepositorySkillsOnly {
 }
 
 // Core serializes root generations. Warmup can check the budget zero times
-// and WebSockets can check it twice. Count only when transport is ready.
+// and WebSockets can check it twice. Core also sends a new request for each
+// retry, so count a model call only when its response completes.
 #[derive(Debug, Default)]
 struct RootRequests {
     root: OnceLock<String>,
     failed: Arc<Mutex<Option<String>>>,
-    remaining: Mutex<Option<u64>>,
+    remaining: Arc<Mutex<Option<u64>>>,
     transfer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     stop_after_step: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     other_usage: ThreadUsage,
@@ -259,6 +260,7 @@ struct RootRequests {
 
 struct Attempt {
     failed: Arc<Mutex<Option<String>>>,
+    remaining: Arc<Mutex<Option<u64>>>,
     observer: Option<(String, Output)>,
 }
 
@@ -324,9 +326,6 @@ impl ModelRequestContributor for RootRequests {
                 usage: self.other_usage.clone(),
             }));
         }
-        if let Some(left) = self.remaining.lock().unwrap().as_mut() {
-            *left = left.saturating_sub(1);
-        }
         let observer = self.model_observer.get().and_then(|output| {
             // HTTP retries can share a generation. The private relay assigns an
             // attempt ID on each send and removes this key before forwarding.
@@ -339,6 +338,7 @@ impl ModelRequestContributor for RootRequests {
         });
         Some(Box::new(Attempt {
             failed: self.failed.clone(),
+            remaining: self.remaining.clone(),
             observer,
         }))
     }
@@ -348,8 +348,14 @@ impl ModelResponseInterceptor for Attempt {
     fn intercept(self: Box<Self>, stream: ModelResponseStream) -> ModelResponseStream {
         let mut id = None;
         let failed = self.failed;
+        let remaining = self.remaining;
         let stream = stream.inspect(move |event| match event {
             Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
+            Ok(ResponseEvent::Completed { .. }) => {
+                if let Some(left) = remaining.lock().unwrap().as_mut() {
+                    *left = left.saturating_sub(1);
+                }
+            }
             Err(ModelResponseError::CyberPolicy { .. }) => {
                 if let Ok(mut failed) = failed.lock() {
                     *failed = id.take();
@@ -795,7 +801,7 @@ async fn open_inner(
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
     let requests = Arc::new(RootRequests {
-        remaining: Mutex::new(remaining),
+        remaining: Arc::new(Mutex::new(remaining)),
         ..Default::default()
     });
     let manager = thread_manager(
