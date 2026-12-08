@@ -13,6 +13,7 @@ import pytest
 
 import openai_agents
 from openai_agents.classic import Agent as ClassicAgent, RunConfig, Runner, SQLiteSession
+from openai_agents.classic.extensions.memory import AdvancedSQLiteSession
 from openai_agents.classic.testing import ScriptedModel, assistant_message
 from openai_agents.codex import Agent, RunError, SessionNotFound, SQLiteSessionStorage
 
@@ -170,6 +171,126 @@ def test_unsupported_import_is_atomic_and_never_runs_tools(mock_model, tmp_path,
     asyncio.run(run())
     assert mock_model.requests == []
     assert classic_rows(path) == original
+
+
+def write_trip(path, *, branch_turns):
+    async def run():
+        classic = AdvancedSQLiteSession(session_id="trip", db_path=path, create_tables=True)
+        try:
+            for text in ("Paris", "the Ritz"):
+                await classic.add_items(
+                    [
+                        {"role": "user", "content": f"Book {text}."},
+                        assistant_message(f"{text} booked.").model_dump(exclude_unset=True),
+                    ]
+                )
+            await classic.create_branch_from_turn(2, "budget")
+            for text in branch_turns:
+                await classic.add_items(
+                    [
+                        {"role": "user", "content": f"Book {text}."},
+                        assistant_message(f"{text} booked.").model_dump(exclude_unset=True),
+                    ]
+                )
+            await classic.switch_to_branch("main")
+            await classic.add_items(
+                [
+                    {"role": "user", "content": "Book the Louvre."},
+                    assistant_message("the Louvre booked.").model_dump(exclude_unset=True),
+                ]
+            )
+        finally:
+            classic.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("branch_turns", "structure"),
+    [
+        (["a hostel"], None),
+        (["a hostel"], "DELETE FROM message_structure WHERE branch_id != 'main'"),
+        (["a hostel"], "UPDATE message_structure SET branch_id = 'main'"),
+        ([], "UPDATE message_structure SET sequence_number = 100 - sequence_number"),
+    ],
+)
+def test_import_refuses_messages_off_the_main_branch(mock_model, tmp_path, branch_turns, structure):
+    path = tmp_path / "v0.db"
+    write_trip(path, branch_turns=branch_turns)
+    if structure:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(structure)
+    original = classic_rows(path)
+
+    async def run():
+        storage = SQLiteSessionStorage(path)
+        with pytest.raises(RunError) as error:
+            await storage.import_classic("trip", agent=Agent(model="test"))
+        assert error.value.code == "unsupported_classic_history"
+        async with storage.lock("trip") as record:
+            assert record.state is None
+
+    asyncio.run(run())
+    assert mock_model.requests == []
+    assert classic_rows(path) == original
+
+
+def test_import_keeps_main_when_a_branch_added_nothing(mock_model, tmp_path):
+    path = tmp_path / "v0.db"
+    write_trip(path, branch_turns=[])
+    agent = Agent(model="test", subagents=False)
+
+    async def run():
+        storage = SQLiteSessionStorage(path)
+        await storage.import_classic("trip", agent=agent)
+        mock_model.reply("Paris, the Ritz and the Louvre.")
+        async with agent.session(storage=storage, session_id="trip", environment=None) as session:
+            await session.run("What did I book?")
+
+    asyncio.run(run())
+    sent = [
+        part["text"]
+        for item in mock_model.requests[0]["input"]
+        if item.get("role") in {"user", "assistant"}
+        for part in item["content"]
+    ][-7:]
+    assert sent == [
+        "Book Paris.",
+        "Paris booked.",
+        "Book the Ritz.",
+        "the Ritz booked.",
+        "Book the Louvre.",
+        "the Louvre booked.",
+        "What did I book?",
+    ]
+
+
+def test_plain_session_imports_beside_a_branched_one(mock_model, tmp_path):
+    path = tmp_path / "v0.db"
+    write_trip(path, branch_turns=["a hostel"])
+
+    async def write_plain():
+        plain = SQLiteSession("oslo", path)
+        try:
+            await plain.add_items(
+                [
+                    {"role": "user", "content": "Plan Oslo."},
+                    assistant_message("Oslo plan.").model_dump(exclude_unset=True),
+                ]
+            )
+        finally:
+            plain.close()
+
+    asyncio.run(write_plain())
+
+    async def run():
+        storage = SQLiteSessionStorage(path)
+        await storage.import_classic("oslo", agent=Agent(model="test"))
+        async with storage.lock("oslo") as record:
+            assert record.state is not None
+
+    asyncio.run(run())
+    assert mock_model.requests == []
 
 
 @pytest.mark.parametrize("tamper", ["privileged", "tool", "active_turn"])

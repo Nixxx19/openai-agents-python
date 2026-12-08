@@ -147,7 +147,8 @@ class SQLiteSessionStorage:
         Stop Classic writers first. This imports the default agent_sessions and
         agent_messages tables without changing their rows. Only completed plain
         user/assistant text messages are supported. Tool calls, tool results,
-        privileged roles and other content fail before creating a v1 snapshot.
+        privileged roles, other content and AdvancedSQLiteSession messages off
+        the main branch fail before creating a v1 snapshot.
         The caller supplies the current agent; import disables the executor and
         makes no model requests. Continue with agent.session(storage=self,
         session_id=session_id, environment=None). An existing v1 ID is refused.
@@ -186,13 +187,38 @@ class SQLiteSessionStorage:
             ):
                 raise RunError("Classic session ID was not found", code="classic_session_not_found")
             rows = db.execute(
-                "SELECT message_data FROM agent_messages WHERE session_id = ? ORDER BY id",
+                "SELECT id, message_data FROM agent_messages WHERE session_id = ? ORDER BY id",
                 (session_id,),
             ).fetchall()
+            structure = {row[1] for row in db.execute("PRAGMA table_info(message_structure)")}
+            branched = (
+                {"session_id", "message_id", "branch_id", "sequence_number"} <= structure
+                and db.execute(
+                    "SELECT 1 FROM message_structure WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                is not None
+                and [
+                    message_id
+                    for (message_id,) in db.execute(
+                        "SELECT s.message_id FROM message_structure AS s"
+                        " JOIN agent_messages AS m ON m.id = s.message_id"
+                        " WHERE s.session_id = ?1 AND s.branch_id = 'main' AND m.session_id = ?1"
+                        " ORDER BY s.sequence_number",
+                        (session_id,),
+                    )
+                ]
+                != [message_id for message_id, _ in rows]
+            )
         if not rows:
             raise RunError("Classic session has no messages", code="unsupported_classic_history")
+        if branched:
+            raise RunError(
+                "Classic import supports only sessions whose messages are all on the main "
+                "branch. Continue this session with openai_agents.classic.",
+                code="unsupported_classic_history",
+            )
         try:
-            return [_classic_message(data) for (data,) in rows]
+            return [_classic_message(data) for _, data in rows]
         except (ValueError, TypeError, KeyError, RecursionError):
             # Decoder errors retain the source message. Raise outside the handler.
             pass
