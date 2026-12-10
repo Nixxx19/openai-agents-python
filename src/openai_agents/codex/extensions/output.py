@@ -89,7 +89,8 @@ class StreamText:
     Pass every event to ``update`` and replace the displayed text with each returned snapshot.
     Do not append snapshots.
 
-    Deltas appear immediately; a retry removes unfinished messages, including divergent drafts.
+    Deltas appear immediately. A retry, the next message or the result removes unfinished
+    messages, including divergent drafts, because Codex does not announce every retry.
     Completed messages remain, separated by a blank line.
 
     This display helper leaves source events unchanged and does not validate or accept text.
@@ -112,8 +113,7 @@ class StreamText:
                 None,
             )
             if message is None:
-                message = _DisplayMessage(item_id=event.item_id, text="")
-                self._messages.append(message)
+                message = self._start(event.item_id)
             message.text += event.delta
         elif isinstance(event, ItemCompleted) and isinstance(event.item, MessageItem):
             if event.item.role != "assistant":
@@ -127,11 +127,19 @@ class StreamText:
                 None,
             )
             if message is None:
-                message = _DisplayMessage(item_id=event.item.id, text="")
-                self._messages.append(message)
+                message = self._start(event.item.id)
             message.text = event.item.text
             message.completed = True
-        elif isinstance(event, RunRetrying):
-            self._messages = [message for message in self._messages if message.completed]
+        elif isinstance(event, (RunRetrying, RunResult)):
+            self._drop_drafts()
         after = self.text
         return after if after != before else None
+
+    def _start(self, item_id: str | None) -> _DisplayMessage:
+        self._drop_drafts()
+        message = _DisplayMessage(item_id=item_id, text="")
+        self._messages.append(message)
+        return message
+
+    def _drop_drafts(self) -> None:
+        self._messages = [message for message in self._messages if message.completed]

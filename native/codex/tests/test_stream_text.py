@@ -2,9 +2,17 @@ import asyncio
 
 import pytest
 
-from openai_agents.codex import Agent, ItemCompleted, RunRetrying, TextDelta
+from openai_agents.codex import (
+    Agent,
+    ConversationState,
+    ItemCompleted,
+    RunResult,
+    RunRetrying,
+    TextDelta,
+)
 from openai_agents.codex.extensions.output import StreamText
 from openai_agents.codex.items import MessageItem, ToolCallItem
+from openai_agents.codex.usage import Usage
 
 
 def message(text, item_id):
@@ -13,6 +21,16 @@ def message(text, item_id):
 
 def retry():
     return RunRetrying(message="Retrying", code="stream", additional_details=None)
+
+
+def result():
+    return RunResult(
+        turn_id="turn",
+        final_output=None,
+        new_items=[],
+        usage=Usage(responses=[]),
+        state=ConversationState(thread_id="thread"),
+    )
 
 
 def test_stream_text_preserves_repetition_and_completed_message_boundaries():
@@ -47,6 +65,22 @@ def test_stream_text_reconciles_completed_text():
     assert display.update(message("Final", "a")) == "Final"
     assert display.update(retry()) is None
     assert display.text == "Final"
+
+
+def test_stream_text_replaces_a_draft_abandoned_without_a_retry_event():
+    display = StreamText()
+    display.update(message("Checking.", "a"))
+    display.update(TextDelta(item_id="b", delta="Ticket 42 "))
+    assert display.update(TextDelta(item_id="c", delta="No ticket")) == "Checking.\n\nNo ticket"
+    assert display.update(message("No ticket was created.", "c")) == (
+        "Checking.\n\nNo ticket was created."
+    )
+
+
+def test_stream_text_drops_an_abandoned_draft_when_the_turn_ends():
+    display = StreamText()
+    display.update(TextDelta(item_id="a", delta="Ticket 42 "))
+    assert display.update(result()) == ""
 
 
 @pytest.mark.parametrize("answer", ["Ticket 42 is created.", "No ticket was created."])
